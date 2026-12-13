@@ -152,6 +152,8 @@ wss.on('connection', (ws: WebSocket) => {
       hub.broadcastSnapshot(aggregator.seq, aggregator.snapshot());
     } else if (msg.type === 'subscribe_orderbook') {
       trackClientOrderBookSub(ws, msg.symbol);
+    } else if (msg.type === 'history') {
+      hub.sendHistory(ws, msg.symbol, msg.since);
     } else if (msg.type === 'unsubscribe_orderbook') {
       untrackClientOrderBookSub(ws, msg.symbol);
     }

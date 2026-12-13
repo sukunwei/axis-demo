@@ -1,4 +1,4 @@
-import type { MarketDiff } from './protocol.js';
+import type { MarketDiff, PricePoint } from './protocol.js';
 
 export interface RingEntry {
   seq: number;
@@ -18,11 +18,11 @@ export class RingBuffer {
     this.capacity = capacity;
   }
 
-  push(seq: number, changes: MarketDiff[]): void {
+  push(seq: number, changes: MarketDiff[], ts: number = Date.now()): void {
     if (this.buf.length >= this.capacity) {
       this.buf.shift();
     }
-    this.buf.push({ seq, changes, ts: Date.now() });
+    this.buf.push({ seq, changes, ts });
   }
 
   /**
@@ -47,5 +47,41 @@ export class RingBuffer {
 
   clear(): void {
     this.buf = [];
+  }
+
+  /**
+   * Reconstructs the price path of one symbol from the buffered diffs.
+   *
+   * Diffs are field-level, so the price is carried forward: every entry that
+   * mentions the symbol contributes a step-constant point (ts, price).
+   * The result covers [since, now] and starts with the price that was in
+   * effect at `since`.
+   */
+  priceSeries(symbol: string, since: number): PricePoint[] {
+    const path: PricePoint[] = [];
+    let lastPrice: number | undefined;
+    let priceAtSince: number | undefined;
+
+    for (const entry of this.buf) {
+      const inWindow = entry.ts >= since;
+      for (const change of entry.changes) {
+        if (change.symbol !== symbol) continue;
+        const ts = change.ts ?? entry.ts;
+        if (change.price !== undefined) {
+          lastPrice = change.price;
+          if (!inWindow) priceAtSince = change.price;
+        }
+        if (inWindow && lastPrice !== undefined) {
+          path.push({ ts, price: lastPrice });
+        }
+      }
+    }
+
+    // The price in effect when the window opened — the chart needs a point at
+    // the left edge, otherwise the first interval of the window stays empty
+    if (path.length > 0 && path[0].ts > since) {
+      path.unshift({ ts: since, price: priceAtSince ?? path[0].price });
+    }
+    return path;
   }
 }

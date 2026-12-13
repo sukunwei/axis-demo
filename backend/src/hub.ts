@@ -142,6 +142,17 @@ export class Hub {
     }
   }
 
+  /** Send the price path of one symbol over the last `since` ms */
+  sendHistory(ws: WebSocket, symbol: string, since: number): void {
+    if (ws.readyState !== ws.OPEN) return;
+    const points = this.ringBuffer.priceSeries(symbol, since);
+    try {
+      ws.send(JSON.stringify({ type: 'history', symbol, points } satisfies ServerMessage));
+    } catch {
+      this.clients.delete(ws);
+    }
+  }
+
   get clientCount(): number {
     return this.clients.size;
   }

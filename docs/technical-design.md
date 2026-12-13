@@ -126,7 +126,7 @@ flowchart LR
 |--------|------|----------------|
 | **Server** | `server.ts` | HTTP + WebSocket server, feed lifecycle, client message routing |
 | **Aggregator** | `aggregator.ts` | Authoritative in-memory `Map<symbol, MarketItem>`; field-level diff vs `lastSent`; timed flush |
-| **Ring buffer** | `ringBuffer.ts` | Fixed 20k-entry store of `{ seq, changes[] }` for reconnect replay |
+| **Ring buffer** | `ringBuffer.ts` | Fixed 20k-entry store of `{ seq, changes[] }` for reconnect replay and for the chart's price-path backfill |
 | **Hub** | `hub.ts` | Client registry; `resolveHello()` backfill; fan-out with backpressure |
 | **Hyperliquid feed** | `feed/hyperliquid.ts` | **Default.** `allMids` mark prices + per-symbol `l2Book` depth; reconnect with exponential backoff |
 | **Mock feed** | `feed/mock.ts` | **Fallback only.** Deterministic 200-symbol generator for offline dev or HL stall recovery |
@@ -152,6 +152,7 @@ On each upstream tick the aggregator:
 | `set_feed_mode { mode }` | Switch `hyperliquid` ↔ `mock` (client defaults to HL on connect) |
 | `subscribe_orderbook { symbol }` | Subscribe Hyperliquid `l2Book` for detail view (ref-counted server-side) |
 | `unsubscribe_orderbook { symbol }` | Release order book subscription |
+| `history { symbol, since }` | Ask for the price path of one symbol since a timestamp (chart backfill) |
 
 **Server → client**
 
@@ -161,6 +162,7 @@ On each upstream tick the aggregator:
 | `diff { fromSeq, toSeq, changes[] }` | Batched incremental updates |
 | `status { state, serverTs }` | Upstream health (`connected` / `stale`) |
 | `feed_mode { mode }` | Active feed notification |
+| `history { symbol, points[] }` | Price path of one symbol, reconstructed from the ring buffer |
 
 ### 4.4 Reconnect & backfill
 
@@ -250,7 +252,9 @@ flowchart TB
 | **Virtual scroll** | `Watchlist.tsx` | Render ~20 visible rows + overscan, not 200 DOM rows |
 | **Tab inactive rendering** | `App.tsx` | Inactive panels unmount completely; `paused` prop stops RAF when tab hidden |
 | **Canvas chart + ref history** | `PriceChartCanvas`, `usePriceHistoryRef` | Chart reads ref in RAF loop; zero React re-renders on price ticks |
-| **Throttled order book** | `useThrottledOrderBook` | Order book UI ~4 fps; isolated from chart/header |
+| **Time-driven chart sampling** | `usePriceHistoryRef` | RAF-driven sampler puts the live price into the ref buffer every 500 ms; the chart is a fixed 100 s time window, not a feed-event window |
+| **Chart backfill** | `ringBuffer.priceSeries()`, `history` message | The detail page asks the server for the symbol's price path (reconstructed from the ring buffer) so the chart is filled on entry instead of empty for the first minute |
+| **RAF order book** | `OrderBook` | Fixed row structure written straight to the DOM from a RAF loop — zero React re-renders on ticks; the store write itself is already batched once per frame by `frameScheduler` |
 
 ### 5.3 Connection & background behavior
 
@@ -268,8 +272,8 @@ flowchart TB
 |----|-------------|-------------|
 | Watchlist prices | `marketStore.getAsset(symbol).price` | WS diff → FrameScheduler → PriceCell observer |
 | Portfolio P&L | `portfolioStore` computed from live prices | Row observer reads `marketStore` per symbol |
-| Price chart | `usePriceHistoryRef` (MobX autorun → ref) | Canvas RAF loop; draw only when data changes |
-| Order book | `asset.bids` / `asset.asks` | Hyperliquid `l2Book` → WS diff; `subscribe_orderbook` on detail open |
+| Price chart | `usePriceHistoryRef` (RAF sampler + `history` backfill → ref) | Canvas RAF loop, repainted every frame; time axis over a 100 s window, backfilled from the server's ring buffer |
+| Order book | `asset.bids` / `asset.asks` | Hyperliquid `l2Book` → WS diff → store (once per frame) → RAF loop writes the DOM |
 
 ---
 
