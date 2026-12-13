@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, type RefObject } from 'react';
-import type { PricePoint } from '../hooks/usePriceHistoryRef';
+import { CHART_WINDOW_MS, type PricePoint } from '../hooks/usePriceHistoryRef';
 import { formatTrimmed } from '../lib/format';
 
 interface PriceChartCanvasProps {
@@ -24,6 +24,10 @@ interface ChartLayout {
   labelDecimals: number;
   width: number;
   height: number;
+  /** Right edge of the time window (wall clock at draw time) */
+  now: number;
+  /** Left edge of the time window */
+  tStart: number;
 }
 
 /** Enough precision so adjacent Y grid lines don't collapse to the same label */
@@ -40,12 +44,21 @@ function yLabelDecimals(span: number, assetDecimals: number): number {
   return Math.min(8, Math.max(assetDecimals, fromStep, 2));
 }
 
+/** Points inside the visible time window (data is sorted ascending by time) */
+function inWindow(data: PricePoint[], now: number): PricePoint[] {
+  const tStart = now - CHART_WINDOW_MS;
+  let i = 0;
+  while (i < data.length && data[i].timestamp < tStart) i++;
+  return data.slice(i);
+}
+
 function computeLayout(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
   data: PricePoint[],
   decimals: number,
+  now: number,
 ): ChartLayout | null {
   if (data.length < 2 || width < 8 || height < 8) return null;
 
@@ -90,6 +103,8 @@ function computeLayout(
     labelDecimals,
     width,
     height,
+    now,
+    tStart: now - CHART_WINDOW_MS,
   };
 }
 
@@ -98,13 +113,17 @@ function drawChart(
   layout: ChartLayout,
   data: PricePoint[],
   stroke: string,
-  hoverIndex: number | null,
+  hoverTs: number | null,
 ): void {
-  const { padLeft, padTop, plotW, plotH, min, span, labelDecimals, width, height } = layout;
+  const { padLeft, padTop, plotW, plotH, min, span, labelDecimals, width, height, now, tStart } = layout;
 
   ctx.clearRect(0, 0, width, height);
 
-  const toX = (i: number) => padLeft + (i / (data.length - 1)) * plotW;
+  /** Time → X: a real time axis, so gaps are shown as gaps */
+  const toX = (ts: number) => {
+    const raw = padLeft + ((ts - tStart) / CHART_WINDOW_MS) * plotW;
+    return Math.min(padLeft + plotW, Math.max(padLeft, raw));
+  };
   const toY = (price: number) => padTop + plotH - ((price - min) / span) * plotH;
 
   // Grid
@@ -136,13 +155,13 @@ function drawChart(
 
   ctx.beginPath();
   data.forEach((pt, i) => {
-    const x = toX(i);
+    const x = toX(pt.timestamp);
     const y = toY(pt.price);
     if (i === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   });
-  ctx.lineTo(toX(data.length - 1), padTop + plotH);
-  ctx.lineTo(toX(0), padTop + plotH);
+  ctx.lineTo(toX(data[data.length - 1].timestamp), padTop + plotH);
+  ctx.lineTo(toX(data[0].timestamp), padTop + plotH);
   ctx.closePath();
   ctx.fillStyle = gradient;
   ctx.fill();
@@ -154,21 +173,23 @@ function drawChart(
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
   data.forEach((pt, i) => {
-    const x = toX(i);
+    const x = toX(pt.timestamp);
     const y = toY(pt.price);
     if (i === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   });
   ctx.stroke();
 
-  const last = data[data.length - 1];
   const lastIdx = data.length - 1;
-  const highlightIdx = hoverIndex ?? lastIdx;
-  const hx = toX(highlightIdx);
-  const hy = toY(data[highlightIdx].price);
+  // The hovered point is identified by timestamp: the hover index refers to
+  // the full buffer, while the drawn series is the in-window slice.
+  const hovered = hoverTs !== null ? data.find((p) => p.timestamp === hoverTs) : undefined;
+  const highlight = hovered ?? data[lastIdx];
+  const hx = toX(highlight.timestamp);
+  const hy = toY(highlight.price);
 
   // Hover crosshair
-  if (hoverIndex !== null) {
+  if (hovered !== undefined) {
     ctx.strokeStyle = '#52525b';
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 4]);
@@ -182,10 +203,10 @@ function drawChart(
   // Point dot (hover or last)
   ctx.beginPath();
   ctx.fillStyle = stroke;
-  ctx.arc(hx, hy, hoverIndex !== null ? 4 : 3, 0, Math.PI * 2);
+  ctx.arc(hx, hy, hovered !== undefined ? 4 : 3, 0, Math.PI * 2);
   ctx.fill();
 
-  // X label
+  // X labels — the right edge is the current wall clock
   ctx.fillStyle = '#71717a';
   ctx.font = '11px ui-sans-serif, system-ui, sans-serif';
   ctx.textAlign = 'left';
@@ -197,16 +218,40 @@ function drawChart(
       second: '2-digit',
       hour12: false,
     });
-  ctx.fillText(fmt(data[0].timestamp), padLeft, padTop + plotH + 6);
+  ctx.fillText(fmt(tStart), padLeft, padTop + plotH + 6);
   ctx.textAlign = 'right';
-  ctx.fillText(fmt(last.timestamp), padLeft + plotW, padTop + plotH + 6);
+  ctx.fillText(fmt(now), padLeft + plotW, padTop + plotH + 6);
 }
 
-function indexAtX(layout: ChartLayout, dataLen: number, clientX: number, rectLeft: number): number {
+/** X → nearest data index, using the time axis */
+function indexAtX(
+  layout: ChartLayout,
+  data: PricePoint[],
+  clientX: number,
+  rectLeft: number,
+): number {
   const x = clientX - rectLeft - layout.padLeft;
-  if (x < 0 || x > layout.plotW || dataLen < 2) return -1;
-  const ratio = x / layout.plotW;
-  return Math.min(dataLen - 1, Math.max(0, Math.round(ratio * (dataLen - 1))));
+  if (x < 0 || x > layout.plotW || data.length < 2) return -1;
+  const ts = layout.tStart + (x / layout.plotW) * CHART_WINDOW_MS;
+
+  // Binary search: last index with timestamp <= ts
+  let lo = 0;
+  let hi = data.length - 1;
+  let idx = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (data[mid].timestamp <= ts) {
+      idx = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  const next = Math.min(data.length - 1, idx + 1);
+  const dPrev = Math.abs(data[idx].timestamp - ts);
+  const dNext = Math.abs(data[next].timestamp - ts);
+  return dNext < dPrev ? next : idx;
 }
 
 export const PriceChartCanvas = memo(function PriceChartCanvas({
@@ -221,58 +266,50 @@ export const PriceChartCanvas = memo(function PriceChartCanvas({
   const rafRef = useRef<number>(0);
   const sizeRef = useRef({ w: 0, h: 0 });
   const layoutRef = useRef<ChartLayout | null>(null);
-  const hoverIndexRef = useRef<number | null>(null);
-  const lastRef = useRef({ len: 0, ts: 0, price: 0, stroke: '', w: 0, h: 0, hover: -1 });
+  const hoverTsRef = useRef<number | null>(null);
 
   const paint = useCallback(
-    (force = false) => {
+    () => {
       const canvas = canvasRef.current;
       const { w, h } = sizeRef.current;
       const data = dataRef.current;
-      if (!canvas || w <= 0 || h <= 0 || !data || data.length < 2) return;
+      if (!canvas || w <= 0 || h <= 0 || !data) return;
 
-      const last = data[data.length - 1];
-      const hover = hoverIndexRef.current;
-      const prev = lastRef.current;
-      const changed =
-        force ||
-        data.length !== prev.len ||
-        last.timestamp !== prev.ts ||
-        last.price !== prev.price ||
-        stroke !== prev.stroke ||
-        w !== prev.w ||
-        h !== prev.h ||
-        (hover ?? -1) !== prev.hover;
+      const now = Date.now();
+      const hover = hoverTsRef.current;
 
-      if (!changed) return;
-
-      prev.len = data.length;
-      prev.ts = last.timestamp;
-      prev.price = last.price;
-      prev.stroke = stroke;
-      prev.w = w;
-      prev.h = h;
-      prev.hover = hover ?? -1;
-
+      // The time window slides continuously, so the chart is repainted every
+      // frame — there is nothing to short-circuit on.
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      canvas.width = Math.floor(w * dpr);
-      canvas.height = Math.floor(h * dpr);
-      canvas.style.width = `${w}px`;
-      canvas.style.height = `${h}px`;
+      const backingW = Math.floor(w * dpr);
+      const backingH = Math.floor(h * dpr);
+      if (canvas.width !== backingW || canvas.height !== backingH) {
+        // Resizing the backing store also clears it
+        canvas.width = backingW;
+        canvas.height = backingH;
+        canvas.style.width = `${w}px`;
+        canvas.style.height = `${h}px`;
+      }
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      const layout = computeLayout(ctx, w, h, data, decimals);
+      const points = data.length >= 2 ? inWindow(data, now) : [];
+      if (points.length < 2) {
+        ctx.clearRect(0, 0, w, h);
+        return;
+      }
+
+      const layout = computeLayout(ctx, w, h, points, decimals, now);
       if (!layout) return;
       layoutRef.current = layout;
-      drawChart(ctx, layout, data, stroke, hover);
+      drawChart(ctx, layout, points, stroke, hover);
     },
     [dataRef, stroke, decimals],
   );
 
   const updateTooltip = useCallback(
-    (index: number | null) => {
+    (ts: number | null) => {
       const tip = tooltipRef.current;
       const layout = layoutRef.current;
       const data = dataRef.current;
@@ -280,13 +317,19 @@ export const PriceChartCanvas = memo(function PriceChartCanvas({
         if (tip) tip.style.opacity = '0';
         return;
       }
-      if (index === null || index < 0) {
+      if (ts === null) {
         tip.style.opacity = '0';
         return;
       }
 
-      const pt = data[index];
-      const x = layout.padLeft + (index / (data.length - 1)) * layout.plotW;
+      const pt = data.find((p) => p.timestamp === ts);
+      if (!pt) {
+        tip.style.opacity = '0';
+        return;
+      }
+
+      const rawX = layout.padLeft + ((pt.timestamp - layout.tStart) / CHART_WINDOW_MS) * layout.plotW;
+      const x = Math.min(layout.padLeft + layout.plotW, Math.max(layout.padLeft, rawX));
       const y = layout.padTop + layout.plotH - ((pt.price - layout.min) / layout.span) * layout.plotH;
 
       tip.textContent = `$${formatTrimmed(pt.price, layout.labelDecimals)} · ${new Date(pt.timestamp).toLocaleTimeString('en-US', {
@@ -307,7 +350,7 @@ export const PriceChartCanvas = memo(function PriceChartCanvas({
     if (!el) return;
     const ro = new ResizeObserver(() => {
       sizeRef.current = { w: el.clientWidth, h: el.clientHeight };
-      paint(true);
+      paint();
     });
     ro.observe(el);
     sizeRef.current = { w: el.clientWidth, h: el.clientHeight };
@@ -323,22 +366,23 @@ export const PriceChartCanvas = memo(function PriceChartCanvas({
       const data = dataRef.current;
       if (!layout || !data || data.length < 2) return;
       const rect = el.getBoundingClientRect();
-      const idx = indexAtX(layout, data.length, e.clientX, rect.left);
+      const idx = indexAtX(layout, data, e.clientX, rect.left);
       if (idx < 0) {
-        hoverIndexRef.current = null;
+        hoverTsRef.current = null;
         updateTooltip(null);
-        paint(true);
+        paint();
         return;
       }
-      hoverIndexRef.current = idx;
-      updateTooltip(idx);
-      paint(true);
+      const ts = data[idx].timestamp;
+      hoverTsRef.current = ts;
+      updateTooltip(ts);
+      paint();
     };
 
     const onLeave = () => {
-      hoverIndexRef.current = null;
+      hoverTsRef.current = null;
       updateTooltip(null);
-      paint(true);
+      paint();
     };
 
     el.addEventListener('mousemove', onMove);
@@ -349,7 +393,7 @@ export const PriceChartCanvas = memo(function PriceChartCanvas({
     };
   }, [dataRef, paint, updateTooltip]);
 
-  // RAF loop: runs continuously, only redraws when data changes
+  // RAF loop: runs continuously, only redraws when data or the window changed
   useEffect(() => {
     if (paused) {
       cancelAnimationFrame(rafRef.current);
@@ -357,7 +401,7 @@ export const PriceChartCanvas = memo(function PriceChartCanvas({
     }
 
     const loop = () => {
-      paint(false);
+      paint();
       rafRef.current = requestAnimationFrame(loop);
     };
 

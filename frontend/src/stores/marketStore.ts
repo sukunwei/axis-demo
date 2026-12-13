@@ -23,6 +23,8 @@ export class MarketStore {
   private _symbols: string[] = [];
   /** Rolling tick history per symbol — survives detail-page navigation */
   private priceHistories = new Map<string, PriceHistoryPoint[]>();
+  /** Bumped whenever the price history is reset (snapshot / resync / feed switch) */
+  historyEpoch = 0;
 
   constructor() {
     makeAutoObservable(this);
@@ -39,8 +41,11 @@ export class MarketStore {
   private recordPriceTick(symbol: string, ts: number, price: number): void {
     let buf = this.priceHistories.get(symbol);
     if (!buf) {
-      buf = [];
-      this.priceHistories.set(symbol, buf);
+      this.priceHistories.set(symbol, []);
+      // Re-read: MobX converts the stored array into an observable one, so the
+      // local reference must come from the map — otherwise the first tick is
+      // pushed into a detached array and lost.
+      buf = this.priceHistories.get(symbol)!;
     }
     const last = buf[buf.length - 1];
     if (last && last.timestamp === ts) return;
@@ -62,6 +67,9 @@ export class MarketStore {
     runInAction(() => {
       this.assets.clear();
       this.priceHistories.clear();
+      // The price series is discontinuous after a snapshot (resync or feed
+      // switch) — consumers must drop what they collected before.
+      this.historyEpoch += 1;
       for (const item of snapshot) {
         const asset = new Asset(item.symbol);
         asset.fromSnapshot(item);

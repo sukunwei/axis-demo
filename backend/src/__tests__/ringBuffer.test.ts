@@ -71,4 +71,62 @@ describe('RingBuffer', () => {
     expect(rb.latestSeq()).toBe(0);
     expect(rb.readRange(0)).toEqual([]);
   });
+
+  describe('priceSeries', () => {
+    it('reconstructs the price path of one symbol', () => {
+      const rb = new RingBuffer(10);
+      rb.push(1, [{ symbol: 'BTC', price: 100, ts: 1000 }], 1000);
+      rb.push(2, [{ symbol: 'BTC', price: 110, ts: 2000 }], 2000);
+      rb.push(3, [{ symbol: 'ETH', price: 5, ts: 3000 }], 3000);
+
+      // the path always starts at the requested window start
+      expect(rb.priceSeries('BTC', 0)).toEqual([
+        { ts: 0, price: 100 },
+        { ts: 1000, price: 100 },
+        { ts: 2000, price: 110 },
+      ]);
+    });
+
+    it('carries the price forward when a diff has no price field', () => {
+      const rb = new RingBuffer(10);
+      rb.push(1, [{ symbol: 'BTC', price: 100, ts: 1000 }], 1000);
+      rb.push(2, [{ symbol: 'BTC', ts: 2000 }], 2000);
+
+      expect(rb.priceSeries('BTC', 0)).toEqual([
+        { ts: 0, price: 100 },
+        { ts: 1000, price: 100 },
+        { ts: 2000, price: 100 },
+      ]);
+    });
+
+    it('limits the path to the requested window and seeds the opening price', () => {
+      const rb = new RingBuffer(10);
+      rb.push(1, [{ symbol: 'BTC', price: 100, ts: 1000 }], 1000);
+      rb.push(2, [{ symbol: 'BTC', price: 110, ts: 2000 }], 2000);
+
+      const path = rb.priceSeries('BTC', 1500);
+      // the price in effect when the window opened
+      expect(path[0]).toEqual({ ts: 1500, price: 100 });
+      expect(path).toContainEqual({ ts: 2000, price: 110 });
+      expect(path.every((p) => p.ts >= 1500)).toBe(true);
+    });
+
+    it('seeds the opening price when the price did not change before the window', () => {
+      const rb = new RingBuffer(10);
+      // the only price change is inside the window
+      rb.push(1, [{ symbol: 'BTC', price: 100, ts: 2000 }], 2000);
+
+      const path = rb.priceSeries('BTC', 1000);
+      expect(path).toEqual([
+        { ts: 1000, price: 100 },
+        { ts: 2000, price: 100 },
+      ]);
+    });
+
+    it('returns an empty path for an unknown symbol', () => {
+      const rb = new RingBuffer(10);
+      rb.push(1, [{ symbol: 'BTC', price: 100, ts: 1000 }], 1000);
+      expect(rb.priceSeries('NOPE', 0)).toEqual([]);
+    });
+  });
 });

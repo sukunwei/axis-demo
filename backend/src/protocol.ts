@@ -18,13 +18,20 @@ export interface MarketItem {
 // diff: only changed fields, symbol is always present
 export type MarketDiff = { symbol: string } & Partial<Omit<MarketItem, 'symbol'>>;
 
+/** A point of a symbol's price path */
+export interface PricePoint {
+  ts: number;
+  price: number;
+}
+
 // Client → Server
 export type ClientMessage =
   | { type: 'hello'; lastSeq?: number }
   | { type: 'ping'; ts: number }
   | { type: 'set_feed_mode'; mode: FeedMode }
   | { type: 'subscribe_orderbook'; symbol: string }
-  | { type: 'unsubscribe_orderbook'; symbol: string };
+  | { type: 'unsubscribe_orderbook'; symbol: string }
+  | { type: 'history'; symbol: string; since: number };
 
 // Server → Client
 export type ServerMessage =
@@ -33,4 +40,5 @@ export type ServerMessage =
   | { type: 'pong'; ts: number }
   | { type: 'status'; state: 'connected' | 'stale'; serverTs: number }
   | { type: 'feed_mode'; mode: FeedMode }
+  | { type: 'history'; symbol: string; points: PricePoint[] }
   | { type: 'error'; code: string; message: string };

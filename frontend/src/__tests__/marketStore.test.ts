@@ -106,6 +106,25 @@ describe('MarketStore', () => {
     });
   });
 
+  describe('getPriceHistory', () => {
+    it('records the snapshot tick as the first history point', () => {
+      store.applySnapshot([makeItem('BTC', 45000)]);
+      expect(store.getPriceHistory('BTC')).toHaveLength(1);
+    });
+
+    it('appends a point per price change', () => {
+      store.applySnapshot([makeItem('BTC', 45000)]);
+      store.applyDiffBatch([{ symbol: 'BTC', price: 46000, ts: 1000 }]);
+      expect(store.getPriceHistory('BTC')).toHaveLength(2);
+    });
+
+    it('ignores diffs that do not change the price', () => {
+      store.applySnapshot([makeItem('BTC', 45000)]);
+      store.applyDiffBatch([{ symbol: 'BTC', price: 45000, ts: 1000 }]);
+      expect(store.getPriceHistory('BTC')).toHaveLength(1);
+    });
+  });
+
   describe('setSeq', () => {
     it('updates seq', () => {
       store.setSeq(42);

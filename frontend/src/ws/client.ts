@@ -1,5 +1,5 @@
 import { runInAction } from 'mobx';
-import type { ClientMessage, FeedMode, ServerMessage } from '../lib/protocol';
+import type { ClientMessage, FeedMode, PricePoint, ServerMessage } from '../lib/protocol';
 import { connectionStore, marketStore, settingsStore } from '../stores/store-instances';
 import { setWsClient } from '../stores/marketStore';
 import { frameScheduler } from './frameScheduler';
@@ -13,6 +13,10 @@ class WsClient {
   private shouldReconnect = true;
   private pingInterval: ReturnType<typeof setInterval> | null = null;
   private messageHandlers = new Set<(msg: ServerMessage) => void>();
+  /** Per-symbol listeners for the server's price history replies */
+  private historyHandlers = new Map<string, Set<(points: PricePoint[]) => void>>();
+  /** History requests issued while the socket was down — replayed on open */
+  private pendingHistory = new Map<string, number>();
   private offlineHandler = () => {
     if (!navigator.onLine) {
       connectionStore.setReconnecting();
@@ -73,6 +77,29 @@ class WsClient {
     }
   }
 
+  /** Ask the server for the price path of a symbol since `since` (ms) */
+  requestHistory(symbol: string, since: number): void {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.send({ type: 'history', symbol, since });
+      return;
+    }
+    // Not connected yet — replay the request once the socket opens
+    this.pendingHistory.set(symbol, since);
+  }
+
+  /** Subscribe to the price history replies of one symbol */
+  onHistory(symbol: string, handler: (points: PricePoint[]) => void): () => void {
+    let handlers = this.historyHandlers.get(symbol);
+    if (!handlers) {
+      handlers = new Set();
+      this.historyHandlers.set(symbol, handlers);
+    }
+    handlers.add(handler);
+    return () => {
+      handlers?.delete(handler);
+    };
+  }
+
   private open(): void {
     this.ws = new WebSocket(WS_URL);
 
@@ -84,6 +111,11 @@ class WsClient {
       this.send({ type: 'set_feed_mode', mode: preferred });
       const lastSeq = marketStore.seq;
       this.send({ type: 'hello', lastSeq: lastSeq > 0 ? lastSeq : undefined });
+      // Replay history requests that were issued while the socket was down
+      for (const [symbol, since] of this.pendingHistory) {
+        this.send({ type: 'history', symbol, since });
+      }
+      this.pendingHistory.clear();
     };
 
     this.ws.onmessage = (event: MessageEvent) => {
@@ -110,6 +142,14 @@ class WsClient {
         runInAction(() => {
           settingsStore.mockDataEnabled = msg.mode === 'mock';
         });
+        return;
+      }
+
+      if (msg.type === 'history') {
+        const handlers = this.historyHandlers.get(msg.symbol);
+        if (handlers) {
+          for (const handler of handlers) handler(msg.points);
+        }
         return;
       }
 
